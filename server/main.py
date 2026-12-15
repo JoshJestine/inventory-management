@@ -1,7 +1,9 @@
-from fastapi import FastAPI, HTTPException
+import math
+from datetime import datetime, timedelta
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
@@ -89,6 +91,8 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: float
+    lead_time_days: int
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +123,95 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockLineItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+    line_total: float
+    lead_time_days: int
+    trend: str
+
+class RestockRecommendation(BaseModel):
+    budget: float
+    items: List[RestockLineItem]
+    total_cost: float
+    remaining_budget: float
+    lead_time_days: int
+    max_useful_budget: float
+
+class CreateRestockOrderRequest(BaseModel):
+    budget: float = Field(ge=0)
+
+class RestockOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockLineItem]
+    total_cost: float
+    budget: float
+    status: str
+    submitted_date: str
+    lead_time_days: int
+    expected_delivery: str
+
+# Submitted restocking orders live only in process memory, like the rest of the
+# mock data: they survive page reloads but are cleared when the server restarts.
+restock_orders: List[dict] = []
+
+# Lower rank = restocked first. Items whose demand is growing get budget priority.
+TREND_RANK = {'increasing': 0, 'stable': 1, 'decreasing': 2}
+
+def compute_restock_recommendations(budget: float) -> dict:
+    """Pick forecast items to restock within a budget using a greedy demand-gap rule."""
+    # The "gap" is the extra units needed to meet forecasted demand. Items whose
+    # forecast is at or below current demand need no restock and are skipped.
+    candidates = []
+    for f in demand_forecasts:
+        gap = f['forecasted_demand'] - f['current_demand']
+        if gap > 0:
+            candidates.append((f, gap))
+
+    # Rank by trend first (increasing before stable), then by largest gap; SKU is
+    # a final tie-breaker so the result is deterministic.
+    candidates.sort(key=lambda c: (TREND_RANK.get(c[0]['trend'], 3), -c[1], c[0]['item_sku']))
+
+    max_useful_budget = round(sum(f['unit_cost'] * gap for f, gap in candidates), 2)
+
+    items = []
+    remaining = budget
+    for f, gap in candidates:
+        # Buy the full gap if affordable, otherwise as many whole units as the
+        # remaining budget allows (partial fill). The small epsilon guards against
+        # float error turning e.g. 8.75/8.75 into 0.999... and flooring to 0.
+        # We keep going after a partial fill: a cheaper, lower-ranked item may
+        # still fit in what is left.
+        affordable = math.floor(remaining / f['unit_cost'] + 1e-9)
+        qty = min(gap, affordable)
+        if qty <= 0:
+            continue
+        line_total = round(qty * f['unit_cost'], 2)
+        remaining = round(remaining - line_total, 2)
+        items.append({
+            'sku': f['item_sku'],
+            'name': f['item_name'],
+            'quantity': qty,
+            'unit_cost': f['unit_cost'],
+            'line_total': line_total,
+            'lead_time_days': f['lead_time_days'],
+            'trend': f['trend'],
+        })
+
+    total_cost = round(sum(i['line_total'] for i in items), 2)
+    return {
+        'budget': budget,
+        'items': items,
+        'total_cost': total_cost,
+        'remaining_budget': round(budget - total_cost, 2),
+        # An order arrives complete only when its slowest item does.
+        'lead_time_days': max((i['lead_time_days'] for i in items), default=0),
+        'max_useful_budget': max_useful_budget,
+    }
 
 # API endpoints
 @app.get("/")
@@ -303,6 +396,45 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restock/recommendations", response_model=RestockRecommendation)
+def get_restock_recommendations(budget: float = Query(0, ge=0)):
+    """Recommend forecast items to restock within the given budget."""
+    return compute_restock_recommendations(budget)
+
+@app.get("/api/restock-orders", response_model=List[RestockOrder])
+def get_restock_orders():
+    """List submitted restocking orders, newest first."""
+    return list(reversed(restock_orders))
+
+@app.post("/api/restock-orders", response_model=RestockOrder, status_code=201)
+def create_restock_order(request: CreateRestockOrderRequest):
+    """Submit a restocking order for the items recommended at the given budget."""
+    # Recompute on the server instead of accepting items from the client, so
+    # prices and quantities can't be tampered with and always match the rule.
+    recommendation = compute_restock_recommendations(request.budget)
+    if not recommendation['items']:
+        raise HTTPException(
+            status_code=400,
+            detail="Budget is too small to restock any recommended item"
+        )
+
+    submitted = datetime.now().replace(microsecond=0)
+    lead_time = recommendation['lead_time_days']
+    seq = len(restock_orders) + 1
+    order = {
+        'id': f"restock-{seq}",
+        'order_number': f"RST-{seq:04d}",
+        'items': recommendation['items'],
+        'total_cost': recommendation['total_cost'],
+        'budget': request.budget,
+        'status': 'Submitted',
+        'submitted_date': submitted.isoformat(),
+        'lead_time_days': lead_time,
+        'expected_delivery': (submitted + timedelta(days=lead_time)).isoformat(),
+    }
+    restock_orders.append(order)
+    return order
 
 if __name__ == "__main__":
     import uvicorn
